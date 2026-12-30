@@ -5,6 +5,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 from ultralytics import YOLO
 
 from src.croppers.base import BaseBarcodeCropper
@@ -35,7 +36,7 @@ def _resolve_model_path(model_path: str | Path) -> Path:
 
 
 class YoloCropper(BaseBarcodeCropper):
-    """YOLOv8s barcode cropper with false-positive filtering and tray fallback."""
+    """Batched YOLOv8s barcode cropper with false-positive filtering and tray fallback."""
 
     name = "yolo"
 
@@ -51,6 +52,8 @@ class YoloCropper(BaseBarcodeCropper):
         dedupe_iou: float = 0.65,
         max_area_ratio: float = 0.45,
         fallback_on_empty: bool = True,
+        device: str = "auto",
+        half: bool = True,
     ) -> None:
         resolved = _resolve_model_path(model_path)
         self.model = YOLO(str(resolved))
@@ -62,45 +65,37 @@ class YoloCropper(BaseBarcodeCropper):
         self.dedupe_iou = dedupe_iou
         self.max_area_ratio = max_area_ratio
         self.fallback_on_empty = fallback_on_empty
+        self.device = (
+            device
+            if device != "auto"
+            else ("cuda:0" if torch.cuda.is_available() else "cpu")
+        )
+        self.half = bool(half and str(self.device).startswith("cuda"))
         self._predict_lock = threading.Lock()
-        self.last_raw_count = 0
-        self.last_used_fallback = False
 
     def _fallback_crops(self, gray: np.ndarray) -> list[np.ndarray]:
         h, w = gray.shape[:2]
-        regions = [
+        regions = (
             (0.20, 0.20, 0.88, 0.85),
             (0.45, 0.35, 0.85, 0.72),
-        ]
+        )
         crops: list[np.ndarray] = []
         for x1f, y1f, x2f, y2f in regions:
             x1, y1 = int(x1f * w), int(y1f * h)
             x2, y2 = int(x2f * w), int(y2f * h)
             if x2 > x1 and y2 > y1:
-                crops.append(gray[y1:y2, x1:x2])
+                crops.append(np.ascontiguousarray(gray[y1:y2, x1:x2]))
         return crops
 
-    def _locate_and_crop(self, img: np.ndarray) -> list[np.ndarray]:
+    def _extract_crops_from_result(self, img: np.ndarray, result: object) -> list[np.ndarray]:
         h, w = img.shape[:2]
         img_area = float(h * w)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
-        with self._predict_lock:
-            results = self.model.predict(
-                img,
-                conf=self.conf,
-                iou=self.iou,
-                imgsz=self.imgsz,
-                max_det=self.max_det,
-                verbose=False,
-            )
 
         raw_candidates: list[tuple[float, tuple[int, int, int, int]]] = []
-        for r in results:
-            if r.boxes is None or len(r.boxes) == 0:
-                continue
-            boxes = r.boxes.xyxy.cpu().numpy()
-            confs = r.boxes.conf.cpu().numpy()
+        boxes_obj = getattr(result, "boxes", None)
+        if boxes_obj is not None and len(boxes_obj) > 0:
+            boxes = boxes_obj.xyxy.cpu().numpy()
+            confs = boxes_obj.conf.cpu().numpy()
             for box, score in zip(boxes, confs):
                 bx1 = max(0, int(np.floor(box[0])))
                 by1 = max(0, int(np.floor(box[1])))
@@ -113,9 +108,6 @@ class YoloCropper(BaseBarcodeCropper):
                     continue
                 raw_candidates.append((float(score), (bx1, by1, bx2, by2)))
 
-        self.last_raw_count = len(raw_candidates)
-        self.last_used_fallback = False
-
         raw_candidates.sort(key=lambda item: item[0], reverse=True)
         kept_raw: list[tuple[int, int, int, int]] = []
         for _, box in raw_candidates:
@@ -124,11 +116,12 @@ class YoloCropper(BaseBarcodeCropper):
             kept_raw.append(box)
 
         if not kept_raw:
-            if self.fallback_on_empty:
-                self.last_used_fallback = True
-                return self._fallback_crops(gray)
-            return []
+            if not self.fallback_on_empty:
+                return []
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            return self._fallback_crops(gray)
 
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         padded_boxes = [
             (
                 max(0, x1 - self.pad),
@@ -139,4 +132,30 @@ class YoloCropper(BaseBarcodeCropper):
             for x1, y1, x2, y2 in kept_raw
         ]
         padded_boxes.sort(key=lambda b: (b[1], b[0]))
-        return [gray[y1:y2, x1:x2] for x1, y1, x2, y2 in padded_boxes]
+        return [
+            np.ascontiguousarray(gray[y1:y2, x1:x2])
+            for x1, y1, x2, y2 in padded_boxes
+        ]
+
+    def crop_batch(self, images: list[np.ndarray]) -> list[list[np.ndarray]]:
+        if not images:
+            return []
+        with self._predict_lock, torch.inference_mode():
+            results = self.model.predict(
+                source=images,
+                conf=self.conf,
+                iou=self.iou,
+                imgsz=self.imgsz,
+                max_det=self.max_det,
+                device=self.device,
+                half=self.half,
+                verbose=False,
+                stream=False,
+            )
+        return [
+            self._extract_crops_from_result(img, res)
+            for img, res in zip(images, results)
+        ]
+
+    def _locate_and_crop(self, img: np.ndarray) -> list[np.ndarray]:
+        return self.crop_batch([img])[0]
