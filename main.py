@@ -43,6 +43,14 @@ _FORMAT_RANK = {
     "DataMatrix": 5,
     "Code128": 4,
     "Code-128": 4,
+    "DataBar": 4,
+    "DataBar-Expanded": 4,
+    "DataBarExpanded": 4,
+    "DataBar-Limited": 4,
+    "DataBarLimited": 4,
+    "DataBar-Stacked": 4,
+    "DataBarStacked": 4,
+    "DataBarExpandedStacked": 4,
     "EAN-13": 3,
     "EAN13": 3,
     "UPC-A": 2,
@@ -142,7 +150,12 @@ def to_gtin14(text: str, raw_bytes: bytes) -> str | None:
         return match.group(1).zfill(14)
 
     digits = re.sub(r"[()]", "", cleaned)
-    return digits.zfill(14) if digits.isdigit() and len(digits) <= 14 else None
+    if digits.isdigit():
+        if len(digits) == 16 and digits.startswith("01"):
+            return digits[2:]
+        if len(digits) <= 14:
+            return digits.zfill(14)
+    return None
 
 
 def _is_valid_gs1_checksum(digits: str) -> bool:
@@ -160,13 +173,16 @@ def _select_best_index(barcodes: list[Barcode]) -> int:
     best_score: tuple | None = None
     for idx, (barcode, key) in enumerate(zip(barcodes, keys)):
         digits = re.sub(r"[()]", "", barcode.text.strip())
+        check_digits = (
+            digits[2:] if len(digits) == 16 and digits.startswith("01") else digits
+        )
         has_gs1_ai = "(01)" in barcode.text or b"\x1d" in barcode.raw_bytes
         score = (
-            1 if _is_valid_gs1_checksum(digits) else 0,
+            1 if _is_valid_gs1_checksum(check_digits) else 0,
             1 if has_gs1_ai else 0,
             counts[key],
             _FORMAT_RANK.get(barcode.format, 0),
-            len(digits),
+            len(check_digits),
             -idx,
         )
         if best_score is None or score > best_score:
@@ -210,6 +226,7 @@ def _init_scan_worker(
 def _scan_crop_worker(
     gray: np.ndarray,
     save_path_str: str | None,
+    deep: bool = False,
 ) -> tuple[list[Barcode], float, bool]:
     hits, zxing_ms = scan_array_timed(
         gray,
@@ -217,6 +234,7 @@ def _scan_crop_worker(
         clahe=_WORKER_STATE["clahe"],  # type: ignore[arg-type]
         max_upscale_side=_WORKER_STATE["max_upscale_side"],  # type: ignore[arg-type]
         extra_rotations=_WORKER_STATE["extra_rotations"],  # type: ignore[arg-type]
+        deep=deep,
     )
     saved = False
     if hits and save_path_str:
@@ -232,9 +250,13 @@ def _scan_crop_fallback_worker(
     scanner: BaseBarcodeScanner,
     gray: np.ndarray,
     save_path_str: str | None,
+    deep: bool = False,
 ) -> tuple[list[Barcode], float, bool]:
     t0 = time.perf_counter()
-    hits = scanner.scan_array(gray)
+    if isinstance(scanner, ZxingScanner):
+        hits = scanner.scan_array(gray, deep=deep)
+    else:
+        hits = scanner.scan_array(gray)
     scan_ms = (time.perf_counter() - t0) * 1000.0
     saved = False
     if hits and save_path_str:
@@ -357,12 +379,18 @@ def main() -> int:
         "--max-upscale-side",
         type=int,
         default=2000,
-        help="Cap max dimension when upscaling large fallback crops (0 disables cap).",
+        help="Cap max dimension when upscaling large Pass 1 crops (0 disables cap).",
     )
     parser.add_argument(
         "--extra-rotations",
         action="store_true",
-        help="Re-enable redundant manual rotations in zxing scanner.",
+        help="Re-enable redundant manual rotations in Pass 1 zxing scanner.",
+    )
+    parser.add_argument(
+        "--rescue",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run Pass 2 zoomed-tray + deep DataBar/foil rescue on missed items.",
     )
     parser.add_argument(
         "--save-crops",
@@ -424,14 +452,12 @@ def main() -> int:
         print(f"No item folders found in '{data_dir}'.", file=sys.stderr)
         return 1
 
+    item_imgs_map: dict[str, list[Path]] = dict(items)
     total_items = len(items)
     total_images = sum(len(imgs) for _, imgs in items)
     save_crops = bool(args.save_crops and cropper is not None)
     verbose_output = bool(args.verbose or total_items <= 25)
     use_zxing_mp = isinstance(scanner, ZxingScanner)
-
-    read_window = max(args.batch_size, args.batch_size * max(1, args.prefetch_batches))
-    max_in_flight_scans = max(args.scan_workers * 4, args.batch_size * 2)
 
     cropper_label = cropper.name if cropper else "none"
     device_label = getattr(cropper, "device", "cpu") if cropper else "cpu"
@@ -439,7 +465,8 @@ def main() -> int:
     print(
         f"Items: {total_items} ({total_images} imgs) | Cropper: {cropper_label} ({device_label}) | "
         f"Scanner: {scanner.name} ({args.scan_workers} workers) | Decoders: {decoder_label} | "
-        f"Batch: {args.batch_size} | IO: {args.io_workers} | API: {args.api_workers if decoders else 0}"
+        f"Batch: {args.batch_size} | Rescue: {'on' if args.rescue else 'off'} | "
+        f"IO: {args.io_workers} | API: {args.api_workers if decoders else 0}"
     )
     print("=" * 72)
 
@@ -476,7 +503,9 @@ def main() -> int:
     run_t0 = time.perf_counter()
 
     matched = 0
+    rescued_matched = 0
     completed_items = 0
+    pass1_deferred = 0
     total_saved = 0
     total_crops_scanned = 0
     failed_images = 0
@@ -495,11 +524,8 @@ def main() -> int:
     gtin_cache: dict[str, ProductOverview | None] = {}
     gtin_inflight: set[str] = set()
     gtin_inflight_waiters: dict[str, list[dict[str, object]]] = {}
-
-    read_futures: dict = {}
-    scan_futures: dict = {}
     api_futures: dict = {}
-    pending_for_gpu: list[tuple[str, Path, np.ndarray]] = []
+    missed_items: list[tuple[str, list[Path]]] = []
 
     def emit_item_result(
         record: dict[str, object],
@@ -519,9 +545,10 @@ def main() -> int:
             if record["status"] == "MISS":
                 print(f"\n[{record['item_number']}]  MISS  |  saved crops: 0")
             else:
+                tag = " [RESCUED]" if record.get("rescued") else ""
                 gtin = record.get("gtin14")
                 print(
-                    f"\n[{record['item_number']}]  found in {record['source_image']}  |  "
+                    f"\n[{record['item_number']}]{tag}  found in {record['source_image']}  |  "
                     f"barcode: {record['barcode']!r} ({record['format']})  |  "
                     f"saved crops: {record['saved_crops']}"
                 )
@@ -539,14 +566,15 @@ def main() -> int:
             avg_z = (sum(zxing_times) / len(zxing_times)) if zxing_times else 0.0
             print(
                 f"[{completed_items}/{total_items}] "
-                f"matched={matched} | crops={total_crops_scanned} | saved={total_saved} | "
-                f"{completed_items / elapsed:.2f} items/s | avg zxing={avg_z:.2f} ms/item | "
-                f"cache={api_cache_hits} dedup={api_dedup_hits}",
+                f"matched={matched} (rescued={rescued_matched}) | "
+                f"queued_rescue={len(missed_items)} | crops={total_crops_scanned} | "
+                f"saved={total_saved} | avg zxing={avg_z:.2f} ms/item | "
+                f"elapsed={elapsed:.1f}s",
                 flush=True,
             )
 
-    def finalize_item(item_name: str) -> None:
-        nonlocal matched, api_cache_hits, api_dedup_hits, csv_rows
+    def finalize_item(item_name: str, *, rescued: bool = False) -> None:
+        nonlocal matched, rescued_matched, api_cache_hits, api_dedup_hits, csv_rows
         item_remaining.pop(item_name, None)
         hits_with_src = item_hits.pop(item_name, [])
         saved_count = item_saved.pop(item_name, 0)
@@ -568,6 +596,7 @@ def main() -> int:
                 {
                     "item_number": item_name,
                     "status": "MISS",
+                    "rescued": False,
                     "source_image": None,
                     "barcode": None,
                     "format": None,
@@ -582,6 +611,8 @@ def main() -> int:
         best_idx = _select_best_index(barcodes)
         best_barcode, best_source = hits_with_src[best_idx]
         matched += 1
+        if rescued:
+            rescued_matched += 1
 
         csv_writer.writerow(
             {
@@ -598,6 +629,7 @@ def main() -> int:
         record: dict[str, object] = {
             "item_number": item_name,
             "status": "HIT",
+            "rescued": rescued,
             "source_image": best_source,
             "barcode": best_barcode.text,
             "format": best_barcode.format,
@@ -622,30 +654,88 @@ def main() -> int:
         fut = api_pool.submit(decode_product_checked, best_barcode, gtin14, decoders)
         api_futures[fut] = gtin14
 
-    def decrement_item(item_name: str) -> None:
-        item_remaining[item_name] -= 1
-        if item_remaining[item_name] == 0:
-            finalize_item(item_name)
+    def complete_item_stage(item_name: str, *, rescue_pass: bool) -> None:
+        nonlocal pass1_deferred
+        if not rescue_pass and args.rescue and not item_hits.get(item_name):
+            imgs = item_imgs_map.get(item_name, [])
+            if imgs:
+                item_remaining.pop(item_name, None)
+                item_hits.pop(item_name, None)
+                missed_items.append((item_name, imgs))
+                pass1_deferred += 1
+                if not verbose_output and pass1_deferred % max(1, args.progress_every) == 0:
+                    print(
+                        f"  ...deferred {pass1_deferred} missed item(s) to Pass 2 rescue",
+                        flush=True,
+                    )
+                return
+        finalize_item(item_name, rescued=rescue_pass)
 
-    def image_generator():
-        for item_name, imgs in items:
-            if not imgs:
-                finalize_item(item_name)
-                continue
-            item_remaining[item_name] = len(imgs)
-            for img_path in imgs:
-                yield item_name, img_path
+    def drain_api_futures() -> bool:
+        progressed = False
+        for f in [f for f in api_futures if f.done()]:
+            gtin14 = api_futures.pop(f)
+            progressed = True
+            try:
+                overview, had_error = f.result()
+            except Exception as exc:
+                print(
+                    f"Warning: lookup failed for {gtin14} ({exc})", file=sys.stderr
+                )
+                overview, had_error = None, True
+            gtin_inflight.discard(gtin14)
+            if not had_error:
+                gtin_cache[gtin14] = overview
+            for record in gtin_inflight_waiters.pop(gtin14, []):
+                emit_item_result(record, overview)
+        return progressed
 
-    image_iter = image_generator()
-    all_reads_submitted = False
+    def run_stage(stage_items: list[tuple[str, list[Path]]], *, rescue_pass: bool) -> None:
+        nonlocal next_img_id, total_crops_scanned, total_saved, failed_images
 
-    try:
+        stage_batch_size = (
+            max(1, args.batch_size // 2) if rescue_pass else args.batch_size
+        )
+        read_window = max(
+            stage_batch_size, stage_batch_size * max(1, args.prefetch_batches)
+        )
+        max_in_flight_scans = max(args.scan_workers * 4, stage_batch_size * 2)
+
+        crop_fn = (
+            None
+            if cropper is None
+            else (
+                getattr(cropper, "crop_rescue_batch", cropper.crop_batch)
+                if rescue_pass
+                else cropper.crop_batch
+            )
+        )
+
+        def decrement_item(item_name: str) -> None:
+            item_remaining[item_name] -= 1
+            if item_remaining[item_name] == 0:
+                complete_item_stage(item_name, rescue_pass=rescue_pass)
+
+        def image_generator():
+            for item_name, imgs in stage_items:
+                if not imgs:
+                    finalize_item(item_name, rescued=False)
+                    continue
+                item_remaining[item_name] = len(imgs)
+                for img_path in imgs:
+                    yield item_name, img_path
+
+        read_futures: dict = {}
+        scan_futures: dict = {}
+        pending_for_gpu: list[tuple[str, Path, np.ndarray]] = []
+        image_iter = image_generator()
+        all_reads_submitted = False
+
         while (
             not all_reads_submitted
             or read_futures
             or pending_for_gpu
             or scan_futures
-            or api_futures
         ):
             progress = False
 
@@ -672,7 +762,9 @@ def main() -> int:
                 try:
                     img = f.result()
                 except (FileNotFoundError, ValueError, OSError) as exc:
-                    print(f"Warning: {item_name}/{img_path.name}: {exc}", file=sys.stderr)
+                    print(
+                        f"Warning: {item_name}/{img_path.name}: {exc}", file=sys.stderr
+                    )
                     failed_images += 1
                     decrement_item(item_name)
                     continue
@@ -700,36 +792,23 @@ def main() -> int:
                     del img_remaining_crops[img_id]
                     decrement_item(item_name)
 
-            # 4. Drain completed API lookups.
-            for f in [f for f in api_futures if f.done()]:
-                gtin14 = api_futures.pop(f)
+            # 4. Keep draining completed API lookups concurrently.
+            if drain_api_futures():
                 progress = True
-                try:
-                    overview, had_error = f.result()
-                except Exception as exc:
-                    print(
-                        f"Warning: lookup failed for {gtin14} ({exc})", file=sys.stderr
-                    )
-                    overview, had_error = None, True
-                gtin_inflight.discard(gtin14)
-                if not had_error:
-                    gtin_cache[gtin14] = overview
-                for record in gtin_inflight_waiters.pop(gtin14, []):
-                    emit_item_result(record, overview)
 
             # 5. Dispatch one batched GPU crop call when ready.
-            ready_for_gpu = len(pending_for_gpu) >= args.batch_size or (
+            ready_for_gpu = len(pending_for_gpu) >= stage_batch_size or (
                 all_reads_submitted and not read_futures and bool(pending_for_gpu)
             )
             if ready_for_gpu and len(scan_futures) < max_in_flight_scans:
-                take = min(args.batch_size, len(pending_for_gpu))
+                take = min(stage_batch_size, len(pending_for_gpu))
                 batch_meta = pending_for_gpu[:take]
                 del pending_for_gpu[:take]
                 batch_imgs = [entry[2] for entry in batch_meta]
                 batch_crops = (
                     [[img] for img in batch_imgs]
-                    if cropper is None
-                    else cropper.crop_batch(batch_imgs)
+                    if crop_fn is None
+                    else crop_fn(batch_imgs)
                 )
                 del batch_imgs
 
@@ -743,20 +822,31 @@ def main() -> int:
                     for idx, crop in enumerate(crops):
                         total_crops_scanned += 1
                         if cropper is None:
-                            source_label = img_path.stem
+                            source_label = (
+                                f"{img_path.stem}_rescue"
+                                if rescue_pass
+                                else img_path.stem
+                            )
                             save_path_str = None
                         else:
-                            source_label = f"{img_path.stem}_crop_{idx:02d}"
+                            tag = "rescue" if rescue_pass else "crop"
+                            source_label = f"{img_path.stem}_{tag}_{idx:02d}"
                             save_path_str = (
                                 str(crops_dir / item_name / f"{source_label}.png")
                                 if save_crops
                                 else None
                             )
                         if use_zxing_mp:
-                            fut = scan_pool.submit(_scan_crop_worker, crop, save_path_str)
+                            fut = scan_pool.submit(
+                                _scan_crop_worker, crop, save_path_str, rescue_pass
+                            )
                         else:
                             fut = scan_pool.submit(
-                                _scan_crop_fallback_worker, scanner, crop, save_path_str
+                                _scan_crop_fallback_worker,
+                                scanner,
+                                crop,
+                                save_path_str,
+                                rescue_pass,
                             )
                         scan_futures[fut] = (
                             img_id,
@@ -772,6 +862,24 @@ def main() -> int:
                 wait_set = set(read_futures) | set(scan_futures) | set(api_futures)
                 if wait_set:
                     wait(wait_set, return_when=FIRST_COMPLETED)
+
+    try:
+        # Pass 1: fast full-dataset scan across all items.
+        run_stage(items, rescue_pass=False)
+
+        # Pass 2: zoomed-tray + deep foil/DataBar rescue only for Pass 1 misses.
+        if args.rescue and missed_items:
+            print(
+                f"\nPass 2 rescue: retrying {len(missed_items)} missed item(s) "
+                "(zoomed tray YOLO + deep DataBar/foil scan)...",
+                flush=True,
+            )
+            run_stage(missed_items, rescue_pass=True)
+
+        # Drain any remaining async API lookups.
+        while api_futures:
+            wait(set(api_futures), return_when=FIRST_COMPLETED)
+            drain_api_futures()
     finally:
         io_pool.shutdown(wait=True)
         scan_pool.shutdown(wait=True)
@@ -795,8 +903,9 @@ def main() -> int:
 
     print("\n" + "=" * 72)
     print(
-        f"Matched: {matched}/{total_items} | Failed imgs: {failed_images} | "
-        f"Crops scanned: {total_crops_scanned} | Saved crops: {total_saved}"
+        f"Matched: {matched}/{total_items} (rescued in Pass 2: {rescued_matched}) | "
+        f"Failed imgs: {failed_images} | Crops scanned: {total_crops_scanned} | "
+        f"Saved crops: {total_saved}"
     )
     print(
         f"Wall time: {total_s:.2f} s ({total_items / total_s:.2f} items/s, "
